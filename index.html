@@ -2,43 +2,14 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; worker-src 'self' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://cdn.jsdelivr.net; object-src 'none'; base-uri 'self'; form-action 'none';">
   <meta name="referrer" content="no-referrer">
   <title>Papiro - Leitor de PDF</title>
   <link rel="stylesheet" href="styles.css">
-  <style>
-    .search-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.4rem;
-      margin-left: auto;
-    }
-    .search-bar input[type="search"] {
-      padding: 0.35rem 0.6rem;
-      border-radius: 6px;
-      border: 1px solid currentColor;
-      min-width: 180px;
-    }
-    .search-status {
-      font-size: 0.85rem;
-      min-width: 4.5rem;
-      text-align: center;
-    }
-    .private-toggle {
-      display: flex;
-      align-items: center;
-      gap: 0.45rem;
-      margin: 0 0 14px;
-      font-size: 0.9rem;
-      cursor: pointer;
-      user-select: none;
-    }
-  </style>
 </head>
 <body class="initial">
-  <button id="menuButton" class="menu-toggle" aria-controls="menu" aria-expanded="false">
+  <button id="menuButton" class="menu-toggle" aria-controls="menu" aria-expanded="false" aria-label="Minha Biblioteca">
     <span class="icon" aria-hidden="true"><i></i><i></i><i></i></span>
     <span class="label-open">Minha Biblioteca</span>
     <span class="label-close">Fechar</span>
@@ -87,8 +58,8 @@
 
     <div class="search-bar" role="search" aria-label="Buscar no PDF">
       <input id="searchInput" type="search" placeholder="Buscar no PDF..." disabled>
-      <button id="searchPrev" type="button" class="icon-btn" disabled title="Ocorrência anterior">↑</button>
-      <button id="searchNext" type="button" class="icon-btn" disabled title="Próxima ocorrência">↓</button>
+      <button id="searchPrev" type="button" class="icon-btn" disabled title="Ocorrência anterior" aria-label="Ocorrência anterior">↑</button>
+      <button id="searchNext" type="button" class="icon-btn" disabled title="Próxima ocorrência" aria-label="Próxima ocorrência">↓</button>
       <span id="searchStatus" class="search-status"></span>
     </div>
   </div>
@@ -99,7 +70,12 @@
     pdfjs.GlobalWorkerOptions.workerSrc =
       'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
 
-    const MAX_PDF_BYTES = 150 * 1024 * 1024; // 150 MB
+    const MAX_PDF_BYTES = 150 * 1024 * 1024;  // 150 MB
+    const MIN_PAGE_W = 240;                   // narrowest comfortable page; below 2x this the book shows one page
+    const MAX_CANVAS_PIXELS = 4_500_000;      // per rendered page; keeps memory under control on phones
+
+    // same query as the sidebar rule in styles.css: wide layout = sidebar pushes the content
+    const wideLayout = window.matchMedia('(min-width: 900px) and (min-height: 521px)');
 
     const $ = (id) => document.getElementById(id);
     const placeholder = $('placeholder');
@@ -107,12 +83,16 @@
     let book = null;
     let pdfDoc = null;
     let current = null;
-    let currentBlob = null;
     let currentIsPrivate = false;
     let openToken = 0;
     let warningTimer = null;
 
-    // Estado da busca
+    // view hooks, replaced every time a PDF is mounted
+    let relayout = () => {};         // fits the book/page to the space available in the viewer
+    let disposeView = () => {};      // frees the canvases of the current view
+    let layoutFrame = 0;
+
+    // search state
     let pageTexts = [];
     let searchMatches = [];
     let searchIndex = -1;
@@ -258,10 +238,12 @@
       openToken++;
       book?.destroy();
       book = null;
+      disposeView();
+      disposeView = () => {};
+      relayout = () => {};
       pdfDoc?.destroy();
       pdfDoc = null;
       current = null;
-      currentBlob = null;
       currentIsPrivate = false;
       clearSearchState();
       storage.del('last');
@@ -284,7 +266,8 @@
     function setMenu(open) {
       document.body.classList.toggle('menu-open', open);
       $('menuButton').setAttribute('aria-expanded', open);
-      setTimeout(() => window.dispatchEvent(new Event('resize')), 300);
+      $('menuButton').setAttribute('aria-label', open ? 'Fechar' : 'Minha Biblioteca');
+      // the viewer width changes with the sidebar; the ResizeObserver below refits the book
     }
 
     let focusQueue = Promise.resolve();
@@ -305,24 +288,12 @@
             await document.exitFullscreen?.();
           }
         } catch {
-          // Fallback visual caso o navegador ou iframe bloqueie Fullscreen API
+          // visual-only focus mode when the browser blocks the Fullscreen API (e.g. iPhone)
         } finally {
           syncingFullscreen = false;
         }
 
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-        if (current && currentBlob) {
-          await openPdf(current, currentBlob, false, currentIsPrivate);
-        }
-
-        const wrapper = document.querySelector('#viewer .stf__wrapper');
-        if (wrapper) {
-          wrapper.style.marginInline = 'auto';
-        }
-
-        window.dispatchEvent(new Event('resize'));
-        book?.updateState?.();
+        requestLayout(); // the viewer changed size; refit without reopening the PDF
       }).catch(() => {});
       return focusQueue;
     }
@@ -334,7 +305,39 @@
       storage.set('darkPages', enable ? '1' : '0');
     }
 
-    /* ---------- Busca no PDF ---------- */
+    /* ---------- Layout: fit the book to the space available ---------- */
+    function requestLayout() {
+      if (layoutFrame) return;
+      layoutFrame = requestAnimationFrame(() => {
+        layoutFrame = 0;
+        relayout();
+      });
+    }
+
+    // measures the room the viewer offers, ignoring the width cap this code applies to it
+    function measureViewer() {
+      const viewer = $('viewer');
+      const cs = getComputedStyle(viewer);
+      const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+      const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+      const previous = viewer.style.maxWidth;
+      viewer.style.maxWidth = '';
+      const availW = viewer.clientWidth - padX;
+      viewer.style.maxWidth = previous;
+      return { availW, availH: viewer.clientHeight - padY, padX };
+    }
+
+    // pixel width to render pages at, limited by device density and a memory ceiling
+    function wantedPixels(pageW, pageH) {
+      const dpr = window.devicePixelRatio || 1;
+      const density = Math.min(dpr, 2.5, Math.sqrt(MAX_CANVAS_PIXELS / (pageW * pageH)));
+      return Math.max(240, Math.round(pageW * density));
+    }
+
+    new ResizeObserver(requestLayout).observe($('viewer'));
+    window.addEventListener('resize', requestLayout);
+
+    /* ---------- Search in the PDF ---------- */
     function normalizeForSearch(str) {
       return str
         .normalize('NFD')
@@ -361,10 +364,10 @@
           raw += it.str;
           const end = raw.length;
 
-          const tx = pdfjs.Util.transform(viewport.transform, it.transform);
-          const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(it.height) || 10;
-          const x = tx[4] / viewport.width;
-          const yTop = (tx[5] - fontHeight * 0.85) / viewport.height;
+          const m = pdfjs.Util.transform(viewport.transform, it.transform);
+          const fontHeight = Math.hypot(m[2], m[3]) || Math.abs(it.height) || 10;
+          const x = m[4] / viewport.width;
+          const yTop = (m[5] - fontHeight * 0.85) / viewport.height;
           const w = (it.width || 0) / viewport.width;
           const h = (fontHeight * 1.15) / viewport.height;
 
@@ -442,13 +445,30 @@
       syncViewerHighlights();
     }
 
+    function drawHighlights(overlay, pageIndex) {
+      overlay.replaceChildren();
+      if (!searchMatches.length) return;
+      const activeMatch = searchMatches[searchIndex];
+      for (const match of searchMatches) {
+        if (match.pageIndex !== pageIndex) continue;
+        for (const r of match.rects) {
+          const box = document.createElement('div');
+          box.className = match === activeMatch ? 'hl current' : 'hl';
+          box.style.left = `${r.x * 100}%`;
+          box.style.top = `${r.y * 100}%`;
+          box.style.width = `${r.w * 100}%`;
+          box.style.height = `${r.h * 100}%`;
+          overlay.appendChild(box);
+        }
+      }
+    }
+
     /* ---------- Open PDF ---------- */
     async function openPdf(meta, blob, save = false, isPrivate = false) {
       const token = ++openToken;
       hideWarning();
       const previousQuery = $('searchInput').value;
       clearSearchState();
-      currentBlob = blob;
       currentIsPrivate = isPrivate;
 
       let pdf;
@@ -477,12 +497,8 @@
       const first = await pdf.getPage(1);
       if (token !== openToken) return false;
 
-      const isFocus = document.body.classList.contains('focus-mode');
       const base = first.getViewport({ scale: 1 });
       const ratio = base.width / base.height;
-      const height = Math.round(window.innerHeight * (isFocus ? 0.94 : 0.8));
-      const width = Math.round(height * ratio);
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
 
       meta.pages = total;
       meta.opened = Date.now();
@@ -508,90 +524,65 @@
       if (token !== openToken) return false;
       renderList();
 
+      // tear down the previous view
       book?.destroy();
       book = null;
+      disposeView();
+      relayout = () => {};
 
-      function drawHighlightsOnOverlay(overlay, pageIndex) {
-        overlay.innerHTML = '';
-        if (!searchMatches.length) return;
-        const activeMatch = searchMatches[searchIndex];
-        for (const m of searchMatches) {
-          if (m.pageIndex !== pageIndex) continue;
-          const isCurrent = m === activeMatch;
-          for (const r of m.rects) {
-            const box = document.createElement('div');
-            box.style.position = 'absolute';
-            box.style.left = `${r.x * 100}%`;
-            box.style.top = `${r.y * 100}%`;
-            box.style.width = `${r.w * 100}%`;
-            box.style.height = `${r.h * 100}%`;
-            box.style.background = isCurrent ? 'rgba(255, 140, 0, 0.55)' : 'rgba(255, 230, 0, 0.38)';
-            box.style.pointerEvents = 'none';
-            overlay.appendChild(box);
-          }
-        }
-      }
+      const single = total === 1;
+      document.body.classList.toggle('single-page', single);
 
-      // PDF de 1 página
-      if (total === 1) {
-        const wrap = document.createElement('div');
-        wrap.style.position = 'relative';
-        wrap.style.display = 'inline-block';
-
-        const canvas = document.createElement('canvas');
-        const viewport = first.getViewport({ scale: (height / base.height) * dpr });
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        canvas.className = 'single-page-img';
-
-        const overlay = document.createElement('div');
-        overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
-
-        wrap.append(canvas, overlay);
-        await first.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-        if (token !== openToken) return false;
-
-        $('viewer').style.maxWidth = isFocus ? '100vw' : '';
-        $('viewer').replaceChildren(wrap);
-        document.body.classList.add('single-page');
-        $('pageInfo').textContent = '';
-
-        syncViewerHighlights = () => drawHighlightsOnOverlay(overlay, 0);
-        syncViewerHighlights();
-        return true;
-      }
-
-      document.body.classList.remove('single-page');
-
-      const pageEls = Array.from({ length: total }, () => {
+      // one <div class="page"> per page; canvases exist only for pages near the current one
+      const pageEls = [];
+      const inners = [];
+      for (let i = 0; i < total; i++) {
         const el = document.createElement('div');
         el.className = 'page';
-        return el;
-      });
+        const inner = document.createElement('div'); // positioned box for the canvas and the highlights
+        inner.className = 'page-inner';
+        el.append(inner);
+        pageEls.push(el);
+        inners.push(inner);
+      }
 
-      const live = new Map();
+      const viewer = $('viewer');
+      const live = new Map();   // page index -> { canvas, overlay }
+      let renderPx = 0;         // pixel width the pages are rendered at
+      let rerenderTimer = null;
+      let ready = false;
+      let wrap = null;
+      let container = null;
 
-      async function renderPage(i) {
-        if (live.has(i)) return;
+      const stale = () => token !== openToken;
+      const free = (canvas) => { canvas.width = canvas.height = 0; };
+
+      async function renderPage(i, force = false) {
+        const previous = live.get(i);
+        if (previous && !force) return;
         const canvas = document.createElement('canvas');
-        const overlay = document.createElement('div');
-        overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
-        live.set(i, { canvas, overlay });
+        const overlay = previous?.overlay ?? Object.assign(document.createElement('div'), { className: 'page-overlay' });
+        const entry = { canvas, overlay };
+        live.set(i, entry);
 
         try {
           const page = await pdf.getPage(i + 1);
-          if (token !== openToken || live.get(i)?.canvas !== canvas) return;
-          const viewport = page.getViewport({ scale: (width / base.width) * dpr });
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          canvas.style.cssText = 'display:block;width:100%;height:100%';
-          pageEls[i].style.position = 'relative';
-          pageEls[i].replaceChildren(canvas, overlay);
+          if (stale() || live.get(i) !== entry) { free(canvas); return; }
+          const viewport = page.getViewport({ scale: renderPx / base.width });
+          canvas.width = Math.round(viewport.width);
+          canvas.height = Math.round(viewport.height);
           await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+          if (stale() || live.get(i) !== entry) { free(canvas); return; }
+          // swap only after the new canvas is painted, so a re-render never flashes blank
+          inners[i].replaceChildren(canvas, overlay);
+          if (previous) free(previous.canvas);
           page.cleanup();
-          drawHighlightsOnOverlay(overlay, i);
+          drawHighlights(overlay, i);
         } catch {
-          if (live.get(i)?.canvas === canvas) live.delete(i);
+          if (live.get(i) === entry) {
+            live.delete(i); // allows retrying later
+            free(canvas);
+          }
         }
       }
 
@@ -599,10 +590,11 @@
         const entry = live.get(i);
         if (!entry) return;
         live.delete(i);
-        entry.canvas.width = entry.canvas.height = 0;
-        pageEls[i].replaceChildren();
+        free(entry.canvas);
+        inners[i].replaceChildren();
       }
 
+      // renders the pages near the current one and drops the distant ones
       function syncPages(center) {
         for (let i = 0; i < total; i++) {
           const distance = Math.abs(i - center);
@@ -611,34 +603,105 @@
         }
       }
 
-      syncViewerHighlights = () => {
-        for (const [pageIndex, entry] of live.entries()) {
-          drawHighlightsOnOverlay(entry.overlay, pageIndex);
+      function rerender() {
+        const center = book ? book.getCurrentPageIndex() : 0;
+        for (const i of [...live.keys()]) renderPage(i, true);
+        syncPages(center);
+      }
+
+      // sizes the page (single PDF) or caps the width of the viewer (book) so everything fits
+      function fit() {
+        const { availW, availH, padX } = measureViewer();
+        if (availW <= 0 || availH <= 0) return null;
+
+        let pageW;
+        if (single) {
+          pageW = Math.max(40, Math.floor(Math.min(availW, availH * ratio)));
+          wrap.style.width = `${pageW}px`;
+          wrap.style.height = `${Math.round(pageW / ratio)}px`;
+        } else {
+          // two pages only when each one stays comfortable; otherwise a single page
+          const spread = availW >= 2 * MIN_PAGE_W && availH * ratio >= MIN_PAGE_W;
+          pageW = Math.max(40, Math.floor(Math.min(spread ? availW / 2 : availW, availH * ratio)));
+          viewer.style.maxWidth = `${(spread ? pageW * 2 : pageW) + padX}px`;
+        }
+        return { pageW, pageH: pageW / ratio };
+      }
+
+      relayout = () => {
+        const size = fit();
+        if (!size) return;
+        if (book && ready) book.update();
+
+        const wanted = wantedPixels(size.pageW, size.pageH);
+        if (wanted > renderPx * 1.1 || wanted < renderPx * 0.6) {
+          clearTimeout(rerenderTimer);
+          rerenderTimer = setTimeout(() => {
+            renderPx = wanted;
+            rerender();
+          }, 150);
         }
       };
 
-      const container = document.createElement('div');
-      container.append(...pageEls);
-      $('viewer').replaceChildren(container);
-      $('viewer').style.maxWidth = isFocus ? '100vw' : `${width * 2}px`;
+      disposeView = () => {
+        clearTimeout(rerenderTimer);
+        for (const entry of live.values()) free(entry.canvas);
+        live.clear();
+      };
 
+      // mount
+      if (single) {
+        wrap = document.createElement('div');
+        wrap.className = 'single-page-wrap';
+        wrap.append(pageEls[0]);
+        viewer.style.maxWidth = '';
+        viewer.replaceChildren(wrap);
+      } else {
+        container = document.createElement('div');
+        container.append(...pageEls);
+        viewer.replaceChildren(container);
+      }
+
+      const size = fit() ?? { pageW: 300, pageH: 300 / ratio };
+      renderPx = wantedPixels(size.pageW, size.pageH);
+
+      if (single) {
+        $('pageInfo').textContent = '';
+        syncViewerHighlights = () => {
+          const entry = live.get(0);
+          if (entry) drawHighlights(entry.overlay, 0);
+        };
+        syncPages(0);
+        requestLayout();
+        return true;
+      }
+
+      syncViewerHighlights = () => {
+        for (const [pageIndex, entry] of live.entries()) {
+          drawHighlights(entry.overlay, pageIndex);
+        }
+      };
+
+      // stretch mode: the library fits the book to the container; the container is capped by fit()
       book = new St.PageFlip(container, {
-        width,
-        height,
+        width: Math.round(ratio * 1000), // only the aspect ratio matters in stretch mode
+        height: 1000,
         size: 'stretch',
-        minWidth: 250,
-        maxWidth: width,
-        minHeight: Math.round(250 / ratio),
-        maxHeight: height,
+        minWidth: MIN_PAGE_W,            // below 2x this the library switches to one page
+        maxWidth: 3000,
+        minHeight: 50,
+        maxHeight: 4000,
         startPage: meta.page,
         showCover: true
       });
+      // the library forces a minimum size on the container; remove it so small screens can shrink the book
+      container.style.minWidth = '0';
+      container.style.minHeight = '0';
 
       const updateInfo = () => {
         $('pageInfo').textContent = `${book.getCurrentPageIndex() + 1} / ${total}`;
       };
 
-      let ready = false;
       book.on('flip', (e) => {
         if (!ready) return;
         meta.page = e.data;
@@ -655,6 +718,7 @@
       ready = true;
       syncPages(meta.page);
       updateInfo();
+      requestLayout();
       return true;
     }
 
@@ -667,7 +731,7 @@
         showWarning('Esse arquivo não está mais salvo no navegador.');
         return;
       }
-      if (window.innerWidth < 900) setMenu(false);
+      if (!wideLayout.matches) setMenu(false);
       openPdf(meta, file.blob, false, false);
     }
 
@@ -687,7 +751,7 @@
         return;
       }
 
-      if (window.innerWidth < 900) setMenu(false);
+      if (!wideLayout.matches) setMenu(false);
 
       const safeName = sanitizeName(file.name);
       const id = `${safeName}|${file.size}|${file.lastModified}`;
@@ -703,6 +767,13 @@
     $('exitFocusBtn').onclick = () => setFocusMode(false);
     $('darkPagesBtn').onclick = () => setDarkPages(!document.body.classList.contains('dark-pages'));
 
+    // on narrow screens the sidebar overlays the content: tapping outside closes it
+    document.addEventListener('click', (e) => {
+      if (wideLayout.matches || !document.body.classList.contains('menu-open')) return;
+      if (e.target.closest('#menu, #menuButton, #fileInput')) return;
+      setMenu(false);
+    });
+
     document.addEventListener('fullscreenchange', () => {
       const isFs = Boolean(document.fullscreenElement);
       if (!isFs && document.body.classList.contains('focus-mode')) {
@@ -711,6 +782,10 @@
     });
 
     document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !wideLayout.matches && document.body.classList.contains('menu-open')) {
+        setMenu(false);
+        return;
+      }
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
       if (e.key === 'ArrowLeft') book?.flipPrev();
@@ -737,7 +812,7 @@
       if (storage.get('darkPages') === '1') setDarkPages(true);
       if (!hasStorage) return;
       navigator.storage?.persist?.();
-      if (window.innerWidth >= 900) setMenu(true);
+      if (wideLayout.matches) setMenu(true);
       await renderList();
       const last = storage.get('last');
       if (last) await openFromHistory(last);
